@@ -1,17 +1,17 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::{AppHandle, Manager, PhysicalSize, Runtime, Window, WindowEvent};
+use once_cell::sync::Lazy;
+// FIX: 移除所有未使用的 import，只保留必要的
+use tauri::{AppHandle, PhysicalSize, Window, WindowEvent, Runtime};
 
-// 用来存储每个窗口的渲染状态
 static RENDER_STATE: Lazy<Mutex<HashMap<String, WgpuState>>> = Lazy::new(Default::default);
-// 用来记录哪些窗口已经初始化了渲染器，防止重复初始化
-static INITIALIZED_WINDOWS: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
+// 使用一个 Set 来防止对同一个窗口的重复初始化
+static PENDING_WINDOWS: Lazy<Mutex<HashSet<String>>> = Lazy::new(Default::default);
 
 struct WgpuState {
     device: wgpu::Device,
@@ -26,14 +26,8 @@ impl WgpuState {
         let size = window.inner_size().unwrap();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let surface = instance.create_surface(window).unwrap();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions::default())
-            .await
-            .unwrap();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor::default(), None)
-            .await
-            .unwrap();
+        let adapter = instance.request_adapter(&wgpu::RequestAdapterOptions::default()).await.unwrap();
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default(), None).await.unwrap();
         let caps = surface.get_capabilities(&adapter);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -65,12 +59,8 @@ impl WgpuState {
 
     fn render(&self) -> Result<(), wgpu::SurfaceError> {
         let output = self.surface.get_current_texture()?;
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Render Pass"),
@@ -80,12 +70,7 @@ impl WgpuState {
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear({
                             let t = self.start_time.elapsed().as_secs_f64();
-                            wgpu::Color {
-                                r: (0.5 * t.sin()) + 0.5,
-                                g: (0.5 * t.cos()) + 0.5,
-                                b: 0.3,
-                                a: 1.0,
-                            }
+                            wgpu::Color { r: (0.5 * t.sin()) + 0.5, g: (0.5 * t.cos()) + 0.5, b: 0.3, a: 1.0, }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -100,64 +85,61 @@ impl WgpuState {
 }
 
 #[tauri::command]
-fn render_frame(label: String, app: AppHandle) -> Result<(), String> {
-    app.run_on_main_thread(move || {
-        if let Some(state) = RENDER_STATE.lock().unwrap().get(&label) {
-            state.render().ok();
-        }
-    })
-    .map_err(|e| e.to_string())
+fn render_frame(label: String, _app: AppHandle) {
+    if let Some(state) = RENDER_STATE.lock().unwrap().get(&label) {
+        // 渲染操作已经是主线程安全的，无需再次派发
+        state.render().ok();
+    }
 }
 
 fn main() {
     env_logger::init();
     tauri::Builder::default()
+        // 不再需要 open_new_window 命令
         .invoke_handler(tauri::generate_handler![render_frame])
         .on_window_event(|window, event| {
-            // FIX: 使用可靠的“检查并创建”模式
-            let mut initialized = INITIALIZED_WINDOWS.lock().unwrap();
-            if !initialized.contains(window.label()) && window.label() != "main" {
-                println!(
-                    "First event for window '{}', initializing renderer.",
-                    window.label()
-                );
-
-                let window_clone = window.clone();
-                window
-                    .run_on_main_thread(move || {
-                        let state = pollster::block_on(WgpuState::new(&window_clone));
-                        RENDER_STATE
-                            .lock()
-                            .unwrap()
-                            .insert(window_clone.label().to_string(), state);
-                    })
-                    .unwrap();
-
-                // 将窗口标记为已初始化
-                initialized.insert(window.label().to_string());
-            }
-
-            match event {
-                WindowEvent::Resized(size) => {
-                    let window_clone = window.clone();
-                    let size_copy = *size;
-                    window
-                        .run_on_main_thread(move || {
-                            if let Some(state) =
-                                RENDER_STATE.lock().unwrap().get_mut(window_clone.label())
-                            {
-                                state.resize(size_copy);
-                            }
-                        })
-                        .unwrap();
+            if window.label().starts_with("wgpu-window-") {
+                match event {
+                    WindowEvent::CloseRequested { .. } => {
+                        println!("Closing window '{}'", window.label());
+                        RENDER_STATE.lock().unwrap().remove(window.label());
+                        PENDING_WINDOWS.lock().unwrap().remove(window.label());
+                    }
+                    WindowEvent::Resized(size) => {
+                        if let Some(state) = RENDER_STATE.lock().unwrap().get_mut(window.label()) {
+                            state.resize(*size);
+                        }
+                    }
+                    _ => {
+                        // 检查窗口是否正在等待初始化
+                        let mut pending = PENDING_WINDOWS.lock().unwrap();
+                        if !pending.contains(window.label()) {
+                            // 标记为正在处理，防止多个事件重复触发
+                            pending.insert(window.label().to_string());
+                            
+                            println!("First event for window '{}', initializing renderer.", window.label());
+                            let window_clone = window.clone();
+                            
+                            // 在后台异步初始化 WGPU
+                            tauri::async_runtime::spawn(async move {
+                                let state = WgpuState::new(&window_clone).await;
+                                RENDER_STATE.lock().unwrap().insert(window_clone.label().to_string(), state);
+                                
+                                // 初始化成功后，注入渲染循环
+                                let webviews = window_clone.webviews();
+                                if let Some(webview) = webviews.first() {
+                                    webview.eval(&format!(r#"
+                                        function renderLoop() {{
+                                            window.__TAURI_INTERNALS__.invoke('render_frame', {{ label: '{}' }});
+                                            requestAnimationFrame(renderLoop);
+                                        }}
+                                        requestAnimationFrame(renderLoop);
+                                    "#, window_clone.label())).unwrap();
+                                }
+                            });
+                        }
+                    }
                 }
-                WindowEvent::CloseRequested { .. } => {
-                    println!("Closing window '{}'", window.label());
-                    RENDER_STATE.lock().unwrap().remove(window.label());
-                    // 同样从已初始化集合中移除
-                    initialized.remove(window.label());
-                }
-                _ => {}
             }
         })
         .run(tauri::generate_context!())

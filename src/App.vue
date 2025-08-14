@@ -25,28 +25,15 @@ import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 //   });
 // }
 
-async function openWindow() {
+function openWindow() {
   const label = `wgpu-window-${Date.now()}`;
-
-  const webview = new WebviewWindow(label, {
+  new WebviewWindow(label, {
     url: '/renderer.html',
     title: 'WGPU Render Window',
     width: 800,
     height: 600,
     transparent: true,
-  });
-
-  webview.once('tauri://created', () => {
-    console.log(`Window '${label}' created, starting render loop.`);
-
-    function renderLoop() {
-      // 只要窗口存在就持续请求渲染
-      invoke('render_frame', { label }).catch(() => {
-        // 当窗口关闭，invoke 会失败，我们可以什么都不做来停止循环
-      });
-      requestAnimationFrame(renderLoop);
-    }
-    requestAnimationFrame(renderLoop);
+    decorations: false,
   });
 }
 const greetMsg = ref("");
@@ -84,7 +71,9 @@ async function greet() {
       <button type="submit">Greet</button>
     </form>
     <p>{{ greetMsg }}</p>
-    <button @click="openWindow">打开渲染窗口</button>
+    <div>
+      <button @click="openWindow">打开渲染窗口</button>
+    </div>
   </main>
 </template>
 
