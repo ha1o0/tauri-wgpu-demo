@@ -33,7 +33,7 @@ function openWindow() {
     width: 800,
     height: 600,
     transparent: true,
-    decorations: false,
+    decorations: true,
   });
 }
 const greetMsg = ref("");
