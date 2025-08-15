@@ -3,6 +3,53 @@ import { ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 // FIX: 导入 tauri 的 webview 模块
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { onUnmounted } from 'vue';
+
+// 用于停止渲染循环
+let animationFrameId: number | null = null;
+
+async function openWindow() {
+  const label = `wgpu-window-${Date.now()}`;
+
+  const webview = new WebviewWindow(label, {
+    url: '/renderer.html', // 仍然使用空白透明页面
+    title: 'WGPU Render Window',
+    width: 800,
+    height: 600,
+    transparent: true,
+  });
+
+  webview.once('tauri://created', async () => {
+    console.log(`Window '${label}' created.`);
+    try {
+      // 1. 显式调用后端进行初始化
+      await invoke('init_renderer', { label });
+      console.log(`Renderer for '${label}' initialized successfully.`);
+
+      // 2. 启动渲染循环
+      function renderLoop() {
+        invoke('render_frame', { label });
+        animationFrameId = requestAnimationFrame(renderLoop);
+      }
+      renderLoop();
+
+    } catch (e) {
+      console.error(`Failed to initialize or render for window '${label}':`, e);
+    }
+  });
+
+  webview.once('tauri://error', (e) => {
+    console.error('Failed to create window:', e);
+  });
+}
+
+// 在组件卸载时确保停止渲染循环，避免内存泄漏
+onUnmounted(() => {
+  if (animationFrameId) {
+    cancelAnimationFrame(animationFrameId);
+  }
+});
+
 
 // async function openWindow() {
 //   // 创建一个带唯一标签的窗口
@@ -25,17 +72,17 @@ import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 //   });
 // }
 
-function openWindow() {
-  const label = `wgpu-window-${Date.now()}`;
-  new WebviewWindow(label, {
-    url: '/renderer.html',
-    title: 'WGPU Render Window',
-    width: 800,
-    height: 600,
-    transparent: true,
-    decorations: true,
-  });
-}
+// function openWindow() {
+//   const label = `wgpu-window-${Date.now()}`;
+//   new WebviewWindow(label, {
+//     url: '/renderer.html',
+//     title: 'WGPU Render Window',
+//     width: 800,
+//     height: 600,
+//     transparent: true,
+//     decorations: true,
+//   });
+// }
 const greetMsg = ref("");
 const name = ref("");
 
@@ -45,7 +92,7 @@ async function greet() {
 }
 
 // function openWindow() {
-//   invoke("open_new_window");
+//   invoke("open_native_window");
 // }
 </script>
 
